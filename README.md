@@ -18,8 +18,8 @@ For each of 675 ad campaigns: **how much of the credit it gets under last-touch 
 
 ## Approach
 
-1. **Load** the raw Criteo file into SQLite (`scripts/convert_to_sqlite.py`) so 16.5M rows can be queried without loading everything into memory at once.
-2. **Rebuild journeys** (`scripts/markov_attribution.py`): group impressions by user, order them by timestamp, and turn each user into a path such as `start → campaign A → campaign B → conversion` (or `→ null`). That gives about 6.14M customer journeys.
+1. **Load** the raw Criteo file into SQLite (`scripts/convert_to_sqlite.py`). The file is streamed in chunks, so all 16.5M rows never have to sit in memory at the same time, and the result is indexed for the queries that follow.
+2. **Rebuild journeys** (`scripts/markov_attribution.py`): one journey per conversion, not per user. The impressions that led to a given conversion (same `uid` and `conversion_id`) form a converted path such as `start → campaign A → campaign B → conversion`. Each user's impressions that were never followed by a conversion form one path ending in `→ null`. So a user who bought twice yields two journeys, and ads shown after a purchase aren't credited to it. Impressions are ordered by timestamp within each journey. That gives 6.51M journeys from 6.14M users, 438,730 of which end in a conversion.
 3. **Fit a first-order Markov chain**: count transitions between campaigns and convert them to probabilities.
 4. **Compute removal effects**: for each campaign, delete it from the graph and measure how much the overall probability of reaching `conversion` drops. A campaign's share of all removal effects is its fair share of credit.
 5. **Baseline**: compute standard last-touch credit from the same paths.
@@ -27,14 +27,17 @@ For each of 675 ad campaigns: **how much of the credit it gets under last-touch 
 
 ## Key findings (top 15 campaigns)
 
-- **12 of the 15 biggest campaigns get more credit under last-touch than the Markov model says they earned**, so they are likely over-funded.
-- **Biggest hidden winner: campaign 17686799** earns about **33% more** credit under the Markov model. Last-touch ranks it **#20**; the Markov model ranks it **#10**. It helps start journeys that other campaigns finish.
-- **Most overrated: campaign 9100692**, credited about **26% less** under the Markov model (#10 under last-touch, #15 under Markov).
-- The top campaign (10341182) stays #1 under both methods, but its share still drops by about 16%: credit is spread more evenly once the earlier touchpoints count.
+"Top 15" means the 15 campaigns with the most credit under the Markov model. Percentages compare each campaign's Markov share of credit with its last-touch share.
+
+- **14 of the 15 biggest campaigns get more credit under last-touch than the Markov model gives them**, so last-touch likely over-funds them. For one of them (29427842) the gap is under 1%.
+- **Biggest hidden winner: campaign 5061834** gets about **12% more** credit under the Markov model and moves from **#14** under last-touch to **#8**. It is the only top-15 campaign that gains credit.
+- **Most overrated: campaign 9100693** gets about **23% less** credit under the Markov model (#3 under last-touch, #4 under Markov). Campaign 9100692 is almost as overrated: about 23% less, falling from #10 to #14.
+- **The top campaign, 10341182, stays #1 under both methods**, but its share drops by about 16%. The biggest campaigns lose share across the board, so credit is spread more evenly once earlier touchpoints count.
+- **Just outside the top 15**, campaign 17686799 (#16 under Markov, #25 under last-touch) gets about **41% more** credit under the Markov model, a bigger gap than any campaign inside the top 15.
 
 ## Dashboard
 
-`app.py` is a Streamlit app built for a non-technical marketing audience. It shows three headline metrics (over-credited campaigns, biggest hidden winner, most overrated campaign) and a diverging bar chart of the credit gap for each top campaign. A static HTML version is in `dashboard/attribution-dashboard.html`.
+`app.py` is a Streamlit app built for a non-technical marketing audience. It shows three headline metrics (over-credited campaigns, biggest hidden winner, most overrated campaign) and a diverging bar chart of the credit gap for each top campaign.
 
 ```bash
 pip install -r requirements.txt
@@ -46,12 +49,14 @@ The results CSVs are included in `data/`, so the dashboard runs without the raw 
 ## Reproducing the attribution from raw data
 
 ```bash
-# 1. Download the Criteo Attribution Modeling for Bidding dataset and place the file in data/raw/
-#    (requirements.txt includes kagglehub for downloading it)
+# 1. Download the Criteo Attribution Modeling for Bidding dataset (~650 MB) into data/raw/
+mkdir -p data/raw
+curl -L -o data/raw/criteo_attribution_dataset.tsv.gz \
+  https://huggingface.co/datasets/criteo/criteo-attribution-dataset/resolve/main/criteo_attribution_dataset.tsv.gz
 # 2. Load it into SQLite → data/criteo.db
 python scripts/convert_to_sqlite.py
 # 3. Rebuild paths, fit the Markov chain, compute removal effects and the last-touch baseline
-python scripts/markov_attribution.py   # writes data/markov_attribution.csv and data/last_touch_baseline.csv
+python scripts/markov_attribution.py   # writes the two results CSVs and data/run_summary.json
 ```
 
 ## Repository structure
@@ -63,8 +68,8 @@ python scripts/markov_attribution.py   # writes data/markov_attribution.csv and 
 │   └── markov_attribution.py      # paths, Markov chain, removal effects, last-touch baseline
 ├── data/
 │   ├── markov_attribution.csv     # removal effect + attribution share per campaign (675 rows)
-│   └── last_touch_baseline.csv    # last-touch share per campaign (675 rows)
-├── dashboard/attribution-dashboard.html
+│   ├── last_touch_baseline.csv    # last-touch share per campaign (675 rows)
+│   └── run_summary.json           # impression / journey counts shown in the app header
 └── requirements.txt
 ```
 
@@ -72,6 +77,8 @@ python scripts/markov_attribution.py   # writes data/markov_attribution.csv and 
 
 - A first-order Markov chain only looks one step back; higher-order chains or Shapley-value attribution could capture longer interactions between campaigns.
 - Removal effects measure contribution to conversion probability, not incremental revenue. Holdout experiments would be needed to confirm causal lift.
+- 2,910 of the 435,810 conversion IDs (0.7%) appear under more than one `uid`, probably the same buyer on several devices. Each user's part is kept as its own converted journey, so those conversions are counted slightly more than once.
+- The credit gap is a ratio of the two credit shares. It is only defined for campaigns that last-touch credits at least once, so a campaign that never closes a sale would not appear in the comparison chart.
 
 ## Author
 

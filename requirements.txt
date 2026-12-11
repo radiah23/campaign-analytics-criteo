@@ -1,4 +1,4 @@
-kagglehub[pandas-datasets]
+numpy
 pandas
-streamlit
+streamlit>=1.50
 plotly
